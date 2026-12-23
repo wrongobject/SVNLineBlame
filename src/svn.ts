@@ -30,6 +30,58 @@ function timeoutMs(): number {
     return Math.max(1, sec) * 1000;
 }
 
+function tryDecode(buf: Buffer, encoding: string, fatal = false): string | undefined {
+    try {
+        return new TextDecoder(encoding, fatal ? { fatal: true } : undefined).decode(buf);
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * svn 各命令输出编码并不一致：
+ * - svn blame --xml / svn log --xml 输出 UTF-8
+ * - svn log 纯文本在中文 Windows 上输出系统 ANSI 代码页（GBK）
+ * 因此先严格按 UTF-8 解码，失败再回退到 GBK，避免中文提交日志乱码。
+ */
+function decodeSvnOutput(buf: Buffer): string {
+    const head = buf.subarray(0, 160).toString('latin1');
+    const declared = /encoding=["']([^"']+)["']/i.exec(head)?.[1]?.toLowerCase();
+    if (declared && declared !== 'utf-8' && declared !== 'utf8') {
+        const byDeclared = tryDecode(buf, declared);
+        if (byDeclared !== undefined) {
+            return byDeclared;
+        }
+    }
+    const utf8 = tryDecode(buf, 'utf-8', true);
+    if (utf8 !== undefined) {
+        return utf8;
+    }
+    for (const enc of ['gbk', 'gb18030', 'windows-1252']) {
+        const text = tryDecode(buf, enc);
+        if (text !== undefined) {
+            return text;
+        }
+    }
+    return buf.toString('utf8');
+}
+
+/** 兼容历史仓库中被以 Latin-1 误编码存储的 UTF-8 中文日志 */
+function fixMojibake(text: string): string {
+    if (!text || /[\u4e00-\u9fa5]/.test(text) || !/[\u00c0-\u00ff][\u0080-\u00ff]/.test(text)) {
+        return text;
+    }
+    try {
+        const restored = Buffer.from(text, 'latin1').toString('utf8');
+        if (/[\u4e00-\u9fa5]/.test(restored) && !restored.includes('\ufffd')) {
+            return restored;
+        }
+    } catch {
+        // 无法还原时保持原文
+    }
+    return text;
+}
+
 /** 执行 svn 命令并返回 stdout */
 export function runSvn(
     args: string[],
@@ -49,16 +101,14 @@ export function runSvn(
             return;
         }
 
-        let stdout = '';
-        let stderr = '';
+        const outChunks: Buffer[] = [];
+        const errChunks: Buffer[] = [];
         let settled = false;
         let tokenSub: vscode.Disposable | undefined;
         const outStream = child.stdout;
         const errStream = child.stderr;
-        outStream?.setEncoding('utf8');
-        errStream?.setEncoding('utf8');
-        outStream?.on('data', (chunk: string) => { stdout += chunk; });
-        errStream?.on('data', (chunk: string) => { stderr += chunk; });
+        outStream?.on('data', (chunk: Buffer) => { outChunks.push(chunk); });
+        errStream?.on('data', (chunk: Buffer) => { errChunks.push(chunk); });
 
         const finish = (err?: Error) => {
             if (settled) {
@@ -70,7 +120,7 @@ export function runSvn(
             if (err) {
                 reject(err);
             } else {
-                resolve(stdout);
+                resolve(decodeSvnOutput(Buffer.concat(outChunks)));
             }
         };
 
@@ -89,7 +139,8 @@ export function runSvn(
             if (code === 0) {
                 finish();
             } else {
-                finish(new Error(stderr.trim() || `svn ${args[0]} 退出码 ${code}`));
+                const message = decodeSvnOutput(Buffer.concat(errChunks)).trim();
+                finish(new Error(message || `svn ${args[0]} 退出码 ${code}`));
             }
         });
     });
@@ -119,6 +170,19 @@ function pick(block: string, re: RegExp): string | undefined {
     return m ? decodeXml(m[1]) : undefined;
 }
 
+/**
+ * blame 的空白处理选项。
+ * 默认开启，等价于 svn blame -x "-w --ignore-eol-style"：穿透空白/行尾级别的改动，
+ * 追溯到真正写出这行代码的作者（与 TortoiseSVN 口径一致）。
+ * 显式设为 false 时不做任何处理，按精确逐行 blame 显示最后触碰该行的提交。
+ */
+function blameDiffOptions(): string[] {
+    const ignore = vscode.workspace
+        .getConfiguration('svnBlame')
+        .get<boolean>('blame.ignoreWhitespace', true);
+    return ignore ? ['-x', '-w --ignore-eol-style'] : [];
+}
+
 /** 本地修改信息：当前文件行号与 BASE 行号之间的映射 */
 export interface LocalDiff {
     /** 当前文件行号 -> BASE 行号 */
@@ -142,7 +206,7 @@ export async function blame(
     token?: vscode.CancellationToken
 ): Promise<Map<number, BlameLine>> {
     const out = await runSvn(
-        ['blame', '--xml', '--non-interactive', '-r', 'BASE', path.basename(filePath)],
+        ['blame', '--xml', '--non-interactive', '-r', 'BASE', ...blameDiffOptions(), path.basename(filePath)],
         path.dirname(filePath),
         token
     );
@@ -260,7 +324,7 @@ export async function getCommitInfo(
         revision: Number(entry[1]),
         author: pick(body, AUTHOR_RE) ?? '',
         date: dateText ? parseSvnDate(dateText) : undefined,
-        message: (pick(body, MSG_RE) ?? '').trim()
+        message: fixMojibake((pick(body, MSG_RE) ?? '').trim())
     };
 }
 

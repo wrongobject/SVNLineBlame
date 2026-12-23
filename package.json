@@ -2,7 +2,7 @@
   "name": "svn-blame-hover",
   "displayName": "SVN Blame Hover",
   "description": "鼠标悬停在某一行时显示该行的 SVN 提交信息（作者、版本号、提交时间、提交日志）。",
-  "version": "0.1.1",
+  "version": "0.1.5",
   "publisher": "VergilXiong",
   "license": "MIT",
   "keywords": [
@@ -65,6 +65,11 @@
           "type": "string",
           "default": "YYYY-MM-DD HH:mm",
           "description": "日期显示格式，支持 YYYY / MM / DD / HH / mm / ss。"
+        },
+        "svnBlame.blame.ignoreWhitespace": {
+          "type": "boolean",
+          "default": true,
+          "description": "blame 时忽略空白与行尾差异（-x \"-w --ignore-eol-style\"），追溯到真正写出该行代码的作者（与 TortoiseSVN 一致）。默认开启；设为 false 则按精确逐行 blame 显示最后触碰者。"
         },
         "svnBlame.inline.enabled": {
           "type": "boolean",
